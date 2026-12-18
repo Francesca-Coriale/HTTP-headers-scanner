@@ -298,3 +298,138 @@ def scan(
         status_code = response.status_code,
         findings = findings,
     )
+
+STATUS_COLORS: dict[Status,
+                    str] = {
+                        "ok": "green",
+                        "weak": "yellow",
+                        "missing": "red",
+                    }
+GRADE_COLORS: dict[str,
+                   str] = {
+                       "A": "bright_green",
+                       "B": "green",
+                       "C": "yellow",
+                       "D": "red",
+                       "F": "bright_red",
+                   }
+
+def _render_report(report: ScanReport, console: Console) -> None:
+    """
+    Print the scan report as a rich table plus a grade panel
+    """
+    # The header table — one row per rule
+    table = Table(
+        title = (
+            f"Headers for {report.final_url} "
+            f"(HTTP {report.status_code})"
+        ),
+        title_style = "bold cyan",
+        show_lines = False,
+    )
+    table.add_column("header", style = "bold white", no_wrap = True)
+    table.add_column("status", no_wrap = True)
+    table.add_column("severity", no_wrap = True)
+    table.add_column("note", style = "dim")
+
+    for finding in report.findings:
+        status_color = STATUS_COLORS[finding.status]
+        table.add_row(
+            finding.rule.header,
+            f"[{status_color}]{finding.status}[/{status_color}]",
+            finding.rule.severity,
+            finding.note,
+        )
+    console.print(table)
+
+    # Browsers IGNORE HSTS received over plain HTTP per RFC 6797 §8.1
+    # — if the final response was served over http://, any HSTS grade
+    # above is misleading. Warn so the user does not walk away with a
+    # false sense of security
+    if report.final_url.startswith("http://"):
+        console.print(
+            "[yellow]Note:[/yellow] this response was served over plain "
+            "HTTP. Browsers IGNORE HSTS over HTTP, so any HSTS grade "
+            "above is misleading until the site enforces HTTPS"
+        )
+
+    # The grade panel — big, color-coded, eye-catching
+    grade_color = GRADE_COLORS[report.grade]
+    panel = Panel(
+        f"[bold {grade_color}]Grade: {report.grade}[/bold {grade_color}]\n"
+        f"Score: {report.score} / 100",
+        title = "Result",
+        border_style = grade_color,
+    )
+    console.print(panel)
+
+     # Print recommendations for any non-ok findings, so the user has
+    # an action list — what to add or fix
+    actionable = [f for f in report.findings if f.status != "ok"]
+    if actionable:
+        console.print("\n[bold]Recommendations:[/bold]")
+        for finding in actionable:
+            console.print(
+                f"  • [yellow]{finding.rule.header}[/yellow] "
+                f"— {finding.rule.recommendation}"
+            )
+
+def _build_argument_parser() -> argparse.ArgumentParser:
+    """
+    Construct the argparse parser used by main()
+    """
+    parser = argparse.ArgumentParser(
+        prog = "headers",
+        description = (
+            "Scan a URL for HTTP security headers and grade the result A–F."
+        ),
+    )
+    parser.add_argument(
+        "url",
+        help = "Full URL to scan (must include http:// or https://).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type = float,
+        default = 10.0,
+        help =
+        "Seconds to wait before giving up on the request (default: 10).",
+    )
+    return parser
+
+
+
+
+def main() -> int:
+    """
+    CLI entry point — return an exit code reflecting the scan result
+    """
+    parser = _build_argument_parser()
+    args = parser.parse_args()
+    console = Console()
+
+    # Catch network errors here so the user sees a clean message
+    # instead of a raw traceback. We let httpx's own message bubble
+    # through after our prefix — the underlying error usually has
+    # useful detail (DNS failure, connection refused, etc.)
+    try:
+        report = scan(args.url, timeout = args.timeout)
+    except httpx.RequestError as exc:
+        console.print(
+            f"[red]Request failed:[/red] {type(exc).__name__}: {exc}"
+        )
+        return 2
+
+    _render_report(report, console)
+
+    if report.grade in ("A", "B"):
+        return 0
+    if report.grade in ("C", "D"):
+        return 1
+    return 2
+
+
+# Standard "if invoked directly as a script" guard — lets the file be
+# imported by tests without firing main()
+if __name__ == "__main__":
+    sys.exit(main())
